@@ -1,6 +1,7 @@
 # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+from urllib.parse import urlencode
 
 import frappe
 from frappe import _
@@ -224,7 +225,7 @@ class RequestforQuotation(BuyingController):
 
 		self.validate_email_id(rfq_supplier)
 
-		message = self.supplier_rfq_mail(rfq_supplier, "", self.get_link(), True)
+		message = self.supplier_rfq_mail(rfq_supplier, "", self.get_link(rfq_supplier.supplier), True)
 		message["message"] = sanitize_html(message["message"])
 
 		return message
@@ -234,33 +235,28 @@ class RequestforQuotation(BuyingController):
 		for rfq_supplier in self.suppliers:
 			if rfq_supplier.email_id is not None and rfq_supplier.send_email:
 				self.validate_email_id(rfq_supplier)
+				link = self.get_link(rfq_supplier.supplier)
 
 				# make new user if required
-				update_password_link, contact = self.update_supplier_contact(rfq_supplier, self.get_link())
+				update_password_link, contact = self.update_supplier_contact(rfq_supplier, link)
 
 				self.update_supplier_part_no(rfq_supplier.supplier)
-				self.supplier_rfq_mail(rfq_supplier, update_password_link, self.get_link())
+				self.supplier_rfq_mail(rfq_supplier, update_password_link, link)
 				rfq_supplier.email_sent = 1
 				if not rfq_supplier.contact:
 					rfq_supplier.contact = contact
 				rfq_supplier.save()
 
-	def get_link(self):
-		# RFQ link for supplier portal
-		route = frappe.db.get_value(
-			"Portal Menu Item", {"reference_doctype": "Request for Quotation"}, ["route"]
-		)
-		if not route:
-			frappe.throw(_("Please add Request for Quotation to the sidebar in Portal Settings."))
-
-		return get_url(f"{route}/{self.name}")
+	def get_link(self, supplier: str | None = None):
+		"""The RFQ's page on the supplier portal, opened for this supplier: a user can act for several."""
+		link = f"/supplier-portal/rfqs/{self.name}"
+		return get_url(f"{link}?{urlencode({'supplier': supplier})}" if supplier else link)
 
 	def update_supplier_part_no(self, supplier):
 		self.vendor = supplier
+		part_nos = get_supplier_part_nos([item.item_code for item in self.items], supplier)
 		for item in self.items:
-			item.supplier_part_no = frappe.db.get_value(
-				"Item Supplier", {"parent": item.item_code, "supplier": supplier}, "supplier_part_no"
-			)
+			item.supplier_part_no = part_nos.get(item.item_code)
 
 	def update_supplier_contact(self, rfq_supplier, link):
 		"""Create a new user for the supplier if not set in contact"""
@@ -466,19 +462,9 @@ def can_link_portal_user(user, supplier):
 
 @frappe.whitelist(methods=["POST"])
 def send_supplier_emails(rfq_name: str):
-	check_portal_enabled("Request for Quotation")
 	rfq = frappe.get_doc("Request for Quotation", rfq_name, check_permission="write")
 	if rfq.docstatus == 1:
 		rfq.send_to_supplier()
-
-
-def check_portal_enabled(reference_doctype):
-	if not frappe.db.get_value("Portal Menu Item", {"reference_doctype": reference_doctype}, "enabled"):
-		frappe.throw(
-			_(
-				"Access to Request for Quotation from the portal is disabled. To allow access, enable it in Portal Settings."
-			)
-		)
 
 
 def get_list_context(context=None):
@@ -491,10 +477,23 @@ def get_list_context(context=None):
 			"show_search": True,
 			"no_breadcrumbs": True,
 			"title": _("Request for Quotation"),
-			"list_template": "templates/includes/list/list.html",
 		}
 	)
 	return list_context
+
+
+def get_supplier_part_nos(item_codes, supplier):
+	"""Map each item code to the supplier's part number."""
+	part_nos = {}
+	for row in frappe.get_all(
+		"Item Supplier",
+		filters={"parent": ["in", item_codes], "supplier": supplier},
+		fields=["parent", "supplier_part_no"],
+		order_by="creation",
+	):
+		part_nos.setdefault(row.parent, row.supplier_part_no)
+
+	return part_nos
 
 
 @frappe.whitelist()

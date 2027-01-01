@@ -14,7 +14,7 @@ from frappe.utils.caching import request_cache
 from frappe.website.website_generator import WebsiteGenerator
 
 import erpnext
-from erpnext.accounts.default_accounts import STOCK_ADJUSTMENT, get_default_account
+from erpnext.accounts.default_accounts import OPERATING_COST, STOCK_ADJUSTMENT, get_default_account
 from erpnext.setup.utils import get_exchange_rate
 from erpnext.stock.doctype.item.item import _get_item_details
 from erpnext.stock.get_item_details import get_conversion_factor, get_price_list_rate
@@ -573,6 +573,23 @@ class BOM(WebsiteGenerator):
 	def on_submit(self):
 		self.manage_default_bom()
 		self.update_bom_creator_status()
+		self.warn_missing_operating_cost_account()
+
+	def warn_missing_operating_cost_account(self):
+		"""Manufacture entries need this account for the operating cost row."""
+		if not flt(self.operating_cost) or not cint(erpnext.is_perpetual_inventory_enabled(self.company)):
+			return
+
+		if get_default_account(self.company, OPERATING_COST):
+			return
+
+		frappe.msgprint(
+			_(
+				"This BOM has an operating cost, but Company {0} has no Default Operating Cost Account. Set it before finishing Work Orders, or their Manufacture entries may need an Expense Account on the operating cost rows."
+			).format(bold(self.company)),
+			title=_("Missing Default Operating Cost Account"),
+			indicator="orange",
+		)
 
 	def on_cancel(self):
 		self.db_set("is_active", 0)
@@ -1606,11 +1623,6 @@ def _get_last_valuation_rate_from_sle(item_code, company):
 	return flt(last_val_rate[0].get("valuation_rate")) if last_val_rate else 0
 
 
-def get_list_context(context):
-	context.title = _("Bill of Materials")
-	# context.introduction = _('Boms')
-
-
 def get_step_material_names(bom, operation_row_id):
 	return {row.name for row in bom.items if cint(row.operation_row_id) == cint(operation_row_id)}
 
@@ -2008,14 +2020,9 @@ def _bom_produces_item(bom, item):
 	)
 
 
-def get_backflush_based_on(bom_no=None):
-	backflush_based_on = None
-	if bom_no:
-		backflush_based_on = frappe.db.get_value("BOM", bom_no, "backflush_based_on")
+def get_backflush_based_on(*bom_nos):
+	for bom_no in filter(None, bom_nos):
+		if backflush_based_on := frappe.db.get_value("BOM", bom_no, "backflush_based_on"):
+			return backflush_based_on
 
-	if not backflush_based_on:
-		backflush_based_on = frappe.db.get_single_value(
-			"Manufacturing Settings", "backflush_raw_materials_based_on"
-		)
-
-	return backflush_based_on
+	return frappe.db.get_single_value("Manufacturing Settings", "backflush_raw_materials_based_on")

@@ -323,6 +323,40 @@ class TestPeriodClosingVoucher(ERPNextTestSuite):
 		repost_doc.posting_date = today()
 		repost_doc.save()
 
+	def test_mandatory_dimension_filter_does_not_block_closing_entries(self):
+		cost_center = create_cost_center("Test Cost Center 1")
+
+		make_journal_entry(
+			posting_date="2021-03-15",
+			amount=400,
+			account1="Cost of Goods Sold - TPC",
+			account2="Cash - TPC",
+			cost_center=cost_center,
+			company="Test PCV Company",
+			submit=True,
+		)
+
+		frappe.get_doc(
+			{
+				"doctype": "Accounting Dimension Filter",
+				"accounting_dimension": "Department",
+				"apply_restriction_on_values": 0,
+				"company": "Test PCV Company",
+				"accounts": [{"applicable_on_account": "Cost of Goods Sold - TPC", "is_mandatory": 1}],
+			}
+		).insert()
+
+		pcv = self.make_period_closing_voucher(posting_date="2021-03-31")
+
+		closing_gle = frappe.db.get_value(
+			"GL Entry",
+			{"voucher_no": pcv.name, "account": "Cost of Goods Sold - TPC"},
+			["credit", "department"],
+			as_dict=1,
+		)
+		self.assertEqual(closing_gle.credit, 400)
+		self.assertIsNone(closing_gle.department)
+
 	def test_dimension_grouped_opening_balance_matches_gl_scan(self):
 		"""
 		A dimension-grouped Balance Sheet must produce identical per-dimension
@@ -983,6 +1017,67 @@ class TestPeriodClosingVoucher(ERPNextTestSuite):
 	@ERPNextTestSuite.change_settings("Accounts Settings", {"enable_immutable_ledger": 1})
 	def test_close_foreign_currency_balance_in_mapreduce_controller(self):
 		self.close_and_cancel_foreign_currency_income(self.make_period_closing_voucher_with_mapreduce)
+
+	def make_sub_precision_income(self, posting_date):
+		for income_account in ("Sales - TPC", "Service - TPC"):
+			jv = self.make_income_entry(posting_date, 100, income_account=income_account)
+			for field in ("debit", "credit"):
+				frappe.db.set_value("GL Entry", {"voucher_no": jv.name, field: 100}, field, 100.004)
+
+	def assert_profit_and_loss_fully_closed(self, pcv):
+		pcv.reload()
+		self.assertEqual(pcv.gle_processing_status, "Completed")
+
+		expected = [
+			(pcv.closing_account_head, 0.0, 200.0),
+			("Sales - TPC", 100.0, 0.0),
+			("Service - TPC", 100.0, 0.0),
+		]
+		for doctype, filters in (
+			("GL Entry", {"voucher_no": pcv.name, "is_cancelled": 0}),
+			(
+				"Account Closing Balance",
+				{"period_closing_voucher": pcv.name, "is_period_closing_voucher_entry": 1},
+			),
+		):
+			with self.subTest(doctype=doctype):
+				rows = frappe.get_all(
+					doctype, filters=filters, fields=["account", "debit", "credit"], as_list=True
+				)
+				self.assertEqual(sorted(tuple(row) for row in rows), sorted(expected))
+
+	def test_no_round_off_entry_in_legacy_controller(self):
+		self.make_sub_precision_income("2021-03-15")
+		self.assert_profit_and_loss_fully_closed(self.make_period_closing_voucher(posting_date="2021-12-31"))
+
+	def test_no_round_off_entry_in_mapreduce_controller(self):
+		self.make_sub_precision_income("2021-03-15")
+		self.assert_profit_and_loss_fully_closed(
+			self.make_period_closing_voucher_with_mapreduce(posting_date="2021-12-31")
+		)
+
+	@ERPNextTestSuite.change_settings("System Settings", {"currency_precision": "5"})
+	def test_account_total_does_not_drift_in_legacy_controller(self):
+		for _ in range(20):
+			self.make_income_entry("2021-03-15", 895842708.22968)
+
+		pcv = self.make_period_closing_voucher(posting_date="2021-12-31")
+
+		rows = frappe.get_all(
+			"GL Entry",
+			{"voucher_no": pcv.name, "is_cancelled": 0},
+			["account", "debit", "credit"],
+			as_list=True,
+		)
+		self.assertEqual(
+			sorted(tuple(row) for row in rows),
+			[
+				(pcv.closing_account_head, 0.0, 17916854164.5936),
+				("Sales - TPC", 17916854164.5936, 0.0),
+			],
+		)
+		sales = self.get_gl_balance("Sales - TPC", "2021-12-31")
+		self.assertEqual(sales.debit, sales.credit)
 
 	def test_future_closing_voucher_message_shows_full_name(self):
 		self.make_income_entry("2021-03-15", 1000)

@@ -75,6 +75,8 @@ class QualityInspection(Document):
 		self.db_set("status", "Cancelled")
 
 	def validate(self):
+		self.validate_reference_permission()
+
 		if not self.readings and self.item_code:
 			self.get_item_specification_details()
 
@@ -89,6 +91,14 @@ class QualityInspection(Document):
 		self.validate_status()
 		self.set_child_row_reference()
 		self.set_company()
+
+	def validate_reference_permission(self):
+		"""Only users who can read the reference document may inspect it."""
+		if self.flags.ignore_permissions or not (self.reference_type and self.reference_name):
+			return
+
+		if self.has_value_changed("reference_type") or self.has_value_changed("reference_name"):
+			frappe.has_permission(self.reference_type, "read", self.reference_name, throw=True)
 
 	def set_acceptance_criteria_from_template(self):
 		template = self.quality_inspection_template or frappe.db.get_value(
@@ -307,17 +317,23 @@ class QualityInspection(Document):
 			if not reading.status:
 				frappe.throw(_("Row #{0}: Status is mandatory").format(reading.idx))
 
+	def get_job_card_produced_item(self):
+		finished_good, production_item = frappe.db.get_value(
+			"Job Card", self.reference_name, ["finished_good", "production_item"]
+		) or (None, None)
+		return finished_good or production_item
+
 	def update_qc_reference(self, remove_reference=False):
 		quality_inspection = self.name if self.docstatus < 2 and not remove_reference else ""
 
 		if self.reference_type == "Job Card":
-			if self.reference_name:
+			if self.reference_name and self.item_code == self.get_job_card_produced_item():
 				ref = frappe.qb.DocType(self.reference_type)
 				(
 					frappe.qb.update(ref)
 					.set(ref.quality_inspection, quality_inspection)
 					.set(ref.modified, self.modified)
-					.where((ref.name == self.reference_name) & (ref.production_item == self.item_code))
+					.where(ref.name == self.reference_name)
 				).run()
 
 		else:
@@ -361,7 +377,11 @@ class QualityInspection(Document):
 					self.modified,
 				)
 
-		if self.reference_type and self.reference_name:
+		if (
+			self.reference_type
+			and self.reference_name
+			and frappe.db.exists(self.reference_type, self.reference_name)
+		):
 			frappe.get_lazy_doc(self.reference_type, self.reference_name).notify_update()
 
 	def inspect_and_set_status(self):
@@ -519,12 +539,14 @@ def item_query(doctype: Any, txt: str | None, searchfield: Any, start: int, page
 	if not reference_doctype or not reference_name or not isinstance(reference_name, str):
 		return []
 	elif reference_doctype == "Job Card":
-		return frappe.get_list(
-			"Job Card",
-			filters={"name": reference_name},
-			fields=["production_item", "item_name"],
-			as_list=True,
+		job_cards = frappe.get_list(
+			"Job Card", filters={"name": reference_name}, fields=["finished_good", "production_item"]
 		)
+		if not job_cards:
+			return []
+
+		item_code = job_cards[0].finished_good or job_cards[0].production_item
+		return [[item_code, frappe.get_cached_value("Item", item_code, "item_name")]]
 	else:
 		my_filters = [
 			["items.parent", "=", reference_name],
