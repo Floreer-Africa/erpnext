@@ -19,7 +19,7 @@ from frappe.query_builder.functions import (
 	Substring,
 	Sum,
 )
-from frappe.utils import nowdate, unique
+from frappe.utils import cint, nowdate, unique
 from pypika import CustomFunction, Order
 
 import erpnext
@@ -1088,9 +1088,12 @@ def get_filtered_dimensions(
 		or_filters=or_filters,
 		as_list=1,
 		reference_doctype=reference_doctype,
+		limit_start=cint(start),
+		limit_page_length=cint(page_len),
+		order_by="name asc",
 	)
 
-	return [tuple(d) for d in set(output)]
+	return [tuple(d) for d in dict.fromkeys(output)]
 
 
 @frappe.whitelist()
@@ -1144,27 +1147,33 @@ def warehouse_query(doctype: str, txt: str, searchfield: str, start: int, page_l
 		warehouse_field = meta.get("title_field")
 
 	wh = frappe.qb.DocType("Warehouse")
-	bin_dt = frappe.qb.DocType("Bin")
-
-	# Bin filters go on the LEFT JOIN so warehouses without a matching Bin row are still returned
-	join_condition = bin_dt.warehouse == wh.name
-	for condition in get_filter_conditions_qb("Bin", filter_dict.get("Bin")):
-		join_condition &= condition
 
 	# Base the query on Warehouse so get_query applies its user-permission match conditions;
-	# Bin is left-joined (its filters on the JOIN) so warehouses without a Bin row still match.
+	# Bin is left-joined (its filters inside the JOIN) so warehouses without a Bin row still match.
 	query = frappe.qb.get_query("Warehouse", fields=[warehouse_field], ignore_permissions=False).where(
 		wh[searchfield].like(f"%{txt}%")
 	)
 
 	if frappe.has_permission("Bin", "read"):
+		# The Warehouse link field may ignore user permissions, so join only the stock the user can read
+		bin_dt = frappe.qb.DocType("Bin")
+		bin_query = frappe.qb.get_query("Bin", fields=["name"], ignore_permissions=False).select(
+			bin_dt.warehouse, bin_dt.actual_qty
+		)
+		for condition in get_filter_conditions_qb("Bin", filter_dict.get("Bin")):
+			bin_query = bin_query.where(condition)
+		stock = bin_query.as_("stock")
+
+		# No quantity, instead of 0, for warehouses without a bin the user can read
+		actual_qty = Case().when(
+			stock.warehouse.isnotnull(), Concat("Actual Qty", " : ", Round(stock.actual_qty, 2))
+		)
+
 		query = (
-			query.left_join(bin_dt)
-			.on(join_condition)
-			.select(
-				Concat("Actual Qty", " : ", IfNull(Round(bin_dt.actual_qty, 2), 0)).as_("actual_qty"),
-			)
-			.orderby(IfNull(bin_dt.actual_qty, 0), order=Order.desc)
+			query.left_join(stock)
+			.on(stock.warehouse == wh.name)
+			.select(actual_qty.as_("actual_qty"))
+			.orderby(IfNull(stock.actual_qty, 0), order=Order.desc)
 		)
 
 	for condition in get_filter_conditions_qb("Warehouse", filter_dict.get("Warehouse")):
@@ -1518,3 +1527,46 @@ def get_warehouse_address(doctype: str, txt: str, searchfield: str, start: int, 
 		.limit(page_len)
 	)
 	return query.run(as_list=1)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def get_party_advance_accounts(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict
+):
+	"""Advance accounts a Customer or Supplier default accounts row can be saved with: in the party's
+	billing currency or the company currency, and in the currency of the row's account once one is set."""
+	party_type = filters.get("party_type")
+	if party_type not in ("Customer", "Supplier"):
+		frappe.throw(_("Party Type must be Customer or Supplier"))
+
+	company = filters.get("company")
+	currencies = {
+		filters.get("party_currency"),
+		frappe.get_cached_value("Company", company, "default_currency"),
+	}
+	if account := filters.get("account"):
+		# both accounts of the row must share a currency, which must itself be an allowed one
+		currencies &= {frappe.get_cached_value("Account", account, "account_currency")}
+
+	currencies = sorted(currency for currency in currencies if currency)
+	if not currencies:
+		return []
+
+	return frappe.get_list(
+		"Account",
+		filters={
+			"company": company,
+			"account_type": "Receivable" if party_type == "Customer" else "Payable",
+			"root_type": "Liability" if party_type == "Customer" else "Asset",
+			"is_group": 0,
+			"disabled": 0,
+			"account_currency": ["in", currencies],
+			"name": ["like", f"%{txt}%"],
+		},
+		fields=["name"],
+		order_by="name",
+		limit_start=start,
+		limit_page_length=page_len,
+		as_list=True,
+	)
